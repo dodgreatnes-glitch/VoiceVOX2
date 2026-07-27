@@ -28,8 +28,8 @@ on:
 env:
   VOICEVOX_RESOURCE_VERSION: "0.25.2"
   VOICEVOX_CORE_AND_DOWNLOADER_VERSION: "0.16.2"
-  VOICEVOX_ONNXRUNTIME_VERSION: "voicevox_onnxruntime-1.17.3"
-  VOICEVOX_ADDITIONAL_LIBRARIES_VERSION: "0.2.0"
+  VOICEVOX_ONNXRUNTIME_VERSION: "voicevox_onnxruntime-1.23.2"
+  VOICEVOX_ADDITIONAL_LIBRARIES_VERSION: "0.3.0"
   VOICEVOX_VVM_VERSION: "0.16.4"
 
 defaults:
@@ -73,7 +73,6 @@ jobs:
           - os: windows-2022
             architecture: "x64"
             onnxruntime_device: cuda
-            zlib_url: http://www.winimage.com/zLibDll/zlib123dllx64.zip
             target: windows-nvidia
           # Mac CPU (x64 arch)
           - os: macos-15-intel
@@ -123,48 +122,15 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install gnu-sed coreutils
 
-      # ONNX Runtime providersとCUDA周りをリンクするために使う
+      # ONNX Runtimeのライブラリ識別名とCUDA providerのRPATHを変更するために使う
       - name: <Setup> Install ONNX Runtime dependencies (Linux)
-        if: runner.os == 'Linux' && matrix.onnxruntime_device == 'cuda'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y patchelf
 
       - name: <Setup> Create download directory
         run: mkdir -p download/core
-
-      # zlib
-      - name: <Setup> Export zlib url to calc hash
-        if: matrix.zlib_url != ''
-        run: echo "${{ matrix.zlib_url }}" >> download/zlib_url.txt
-
-      - name: <Setup> Restore cached zlib
-        if: matrix.zlib_url != ''
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        id: zlib-cache-restore
-        with:
-          key: zlib-cache-v1-${{ hashFiles('download/zlib_url.txt') }}
-          path: download/zlib
-
-      - name: <Setup> Download zlib dynamic Library
-        if: steps.zlib-cache-restore.outputs.cache-hit != 'true' && matrix.zlib_url != ''
-        run: |
-          curl -fL --retry 3 --retry-delay 5 "${{ matrix.zlib_url }}" -o download/zlib.zip
-          echo "fd324c6923aa4f45a60413665e0b68bb34a7779d0861849e02d2711ff8efb9a4  download/zlib.zip" | sha256sum --check
-          mkdir -p download/zlib
-
-          # extract only dlls
-          unzip download/zlib.zip dll_${{ matrix.architecture }}/zlibwapi.dll -d download/zlib
-          rm download/zlib.zip
-          mv download/zlib/dll_${{ matrix.architecture }}/zlibwapi.dll download/zlib/zlibwapi.dll
-          rm -r download/zlib/dll_${{ matrix.architecture }}
-
-      - name: <Setup> Save zlib cache
-        if: matrix.zlib_url != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          key: ${{ steps.zlib-cache-restore.outputs.cache-primary-key }}
-          path: download/zlib
 
       - name: <Setup> Set up MSVC
         if: runner.os == 'Windows'
@@ -210,7 +176,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: onnxruntime-cache-restore
         with:
-          key: onnxruntime-${{ runner.os }}-${{ matrix.architecture }}-${{ matrix.onnxruntime_device }}-core${{ env.VOICEVOX_CORE_AND_DOWNLOADER_VERSION }}
+          key: onnxruntime-${{ runner.os }}-${{ matrix.architecture }}-${{ matrix.onnxruntime_device }}-${{ env.VOICEVOX_ONNXRUNTIME_VERSION }}
           path: download/core/onnxruntime
 
       # additional libraries
@@ -315,6 +281,29 @@ jobs:
         with:
           key: ${{ steps.onnxruntime-cache-restore.outputs.cache-primary-key }}
           path: download/core/onnxruntime
+
+      # VOICEVOX CORE 0.16.2でONNX Runtime 1.23.2を読み込むためのワークアラウンド
+      # TODO: コアがonnxruntime 1.23.2をサポートしたら削除する
+      - name: <Setup> Rewrite ONNX Runtime library identity
+        if: runner.os == 'macOS' || runner.os == 'Linux'
+        run: |
+          # NOTE: onnxruntime 1.23.2は互換があるため、識別名だけ偽装してCOREに読み込ませる。
+          EXPECTED_ONNXRUNTIME_VERSION=1.17.3
+          lib_dir=download/core/onnxruntime/lib
+          case "$RUNNER_OS" in
+            macOS)
+              library_path=$lib_dir/libvoicevox_onnxruntime.dylib
+              install_name_tool \
+                -id "@rpath/libvoicevox_onnxruntime.$EXPECTED_ONNXRUNTIME_VERSION.dylib" \
+                "$library_path"
+              # TODO: macOSの正式なコード署名が実装されたら正式に再署名する
+              codesign --force --sign - "$library_path" ;;
+            Linux)
+              library_path=$lib_dir/libvoicevox_onnxruntime.so
+              patchelf \
+                --set-soname "libvoicevox_onnxruntime.so.$EXPECTED_ONNXRUNTIME_VERSION" \
+                "$library_path" ;;
+          esac
 
       - name: <Setup> Download additional libraries
         if: |
@@ -435,9 +424,6 @@ jobs:
 
             # ONNX Runtime providers
             mv download/core/onnxruntime/lib/voicevox_onnxruntime_*.dll dist/run/
-
-            # zlib
-            mv download/zlib/zlibwapi.dll dist/run/
           fi
 
       - name: <Build> Gather DLL dependencies (Linux CUDA)
